@@ -1,0 +1,150 @@
+name: ShuffleDNS Recon Distributed Matrix
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_domain:
+        description: 'Target Domain (e.g., example.com)'
+        required: true
+        type: string
+      custom_wordlist:
+        description: 'URL to a custom wordlist (Leave blank to use defaults)'
+        required: false
+        type: string
+
+# Prevents accidental overlapping runs from exhausting your 20-job limits
+concurrency: 
+  group: recon-workflow
+  cancel-in-progress: false
+
+jobs:
+  prepare-wordlists:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Setup Dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y crunch
+        mkdir -p wordlists
+
+    - name: Cache Default Wordlists
+      id: cache-wordlists
+      uses: actions/cache@v4
+      with:
+        path: wordlists/
+        key: recon-wordlists-${{ runner.os }}-v1
+
+    - name: Prepare Wordlist Data
+      run: |
+        cd wordlists
+        
+        # Check if custom wordlist URL was provided
+        if [ -n "${{ inputs.custom_wordlist }}" ]; then
+          echo "[*] Custom wordlist provided. Downloading..."
+          wget -q "${{ inputs.custom_wordlist }}" -O ../full.txt
+        else
+          echo "[*] No custom wordlist provided. Using defaults..."
+          
+          # Only download the heavy files if the cache missed
+          if [ "${{ steps.cache-wordlists.outputs.cache-hit }}" != "true" ]; then
+            crunch 1 4 abcdefghijklmnopqrstuvwxyz1234567890 > 4_chars.txt
+            wget -q https://github.com/zzzteph/substats/raw/refs/heads/main/wordlists/all -O all.txt
+            wget -q https://raw.githubusercontent.com/zzzteph/probable_subdomains/refs/heads/main/wordlists/hostnames/subdomains_1m.txt -O all2.txt
+            wget -q https://github.com/danielmiessler/SecLists/raw/refs/heads/master/Discovery/DNS/combined_subdomains.txt -O combined.txt
+            wget -q https://memoryleaks.ir/wordlist/10m-sub-voorivex.txt -O yasho.txt || true
+            wget -q https://raw.githubusercontent.com/n0kovo/n0kovo_subdomains/main/n0kovo_subdomains_huge.txt -O kovo_subs.txt
+            wget -q https://wordlists-cdn.assetnote.io/data/manual/best-dns-wordlist.txt -O best-dns-wordlist.txt
+            wget -q https://wordlists-cdn.assetnote.io/data/manual/2m-subdomains.txt -O 2m-subdomains.txt
+            wget -q https://wordlists-cdn.assetnote.io/data/automated/httparchive_subdomains_2026_02_27.txt -O all_subs.txt
+          else
+            echo "[*] Default wordlists successfully loaded from cache!"
+          fi
+          
+          cat *.txt | sort -u > ../full.txt
+        fi
+        
+        cd ..
+        
+        # Download resolvers with a failsafe to reliable public DNS
+        wget -q https://raw.githubusercontent.com/trickest/resolvers/main/resolvers-trusted.txt -O resolvers.txt || true
+        if [ ! -s resolvers.txt ]; then
+          echo "[!] Trickest download failed or empty. Using fallback resolvers."
+          echo -e "8.8.8.8\n1.1.1.1\n9.9.9.9\n8.8.4.4\n1.0.0.1" > resolvers.txt
+        fi
+
+    - name: Split Wordlist into 20 Chunks
+      run: |
+        split -n l/20 full.txt chunk_
+        a=1
+        for i in chunk_*; do
+          mv "$i" "chunk_$a.txt"
+          a=$((a+1))
+        done
+
+    - name: Upload Chunks and Resolvers
+      uses: actions/upload-artifact@v4
+      with:
+        name: prep-data
+        path: |
+          chunk_*.txt
+          resolvers.txt
+        retention-days: 1
+
+  execute-matrix:
+    needs: prepare-wordlists
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        chunk: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+    steps:
+    - name: Install MassDNS
+      run: |
+        git clone https://github.com/blechschmidt/massdns.git
+        cd massdns
+        make
+        sudo cp bin/massdns /usr/local/bin/massdns
+
+    - name: Install Go
+      uses: actions/setup-go@v5
+      with:
+        go-version: '1.21.x'
+
+    - name: Install ShuffleDNS
+      run: |
+        go install -v github.com/projectdiscovery/shuffledns/cmd/shuffledns@latest
+
+    - name: Download Prep Data
+      uses: actions/download-artifact@v4
+      with:
+        name: prep-data
+
+    - name: Execute ShuffleDNS on Chunk ${{ matrix.chunk }}
+      run: |
+        ~/go/bin/shuffledns -w chunk_${{ matrix.chunk }}.txt -d ${{ inputs.target_domain }} -r resolvers.txt -m /usr/local/bin/massdns -o output_${{ matrix.chunk }}.txt -mode bruteforce
+
+    - name: Upload Chunk Output
+      uses: actions/upload-artifact@v4
+      with:
+        name: result-chunk-${{ matrix.chunk }}
+        path: output_${{ matrix.chunk }}.txt
+        retention-days: 1
+
+  merge-results:
+    needs: execute-matrix
+    runs-on: ubuntu-latest
+    steps:
+    - name: Download All Chunk Outputs
+      uses: actions/download-artifact@v4
+      with:
+        pattern: result-chunk-*
+        merge-multiple: true
+
+    - name: Merge and Clean Final Results
+      run: |
+        cat output_*.txt | sort -u > final_subdomains.txt
+
+    - name: Upload Final Subdomains
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.target_domain }}-final-subdomains
+        path: final_subdomains.txt
